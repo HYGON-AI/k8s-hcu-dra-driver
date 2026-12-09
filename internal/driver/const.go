@@ -5,6 +5,7 @@ package driver
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 )
@@ -57,8 +58,8 @@ func InitDeviceSplitCountFromEnv() error {
 }
 
 // InitDeviceMonitorFromEnv loads DEVICE_MONITOR_INTERVAL_SECONDS and
-// DEVICE_MONITOR_MAX_TEMP_C. Empty values keep the defaults; non-positive or
-// non-numeric values return an error.
+// DEVICE_MONITOR_MAX_TEMP_C. Empty values keep the defaults; non-positive,
+// non-numeric or non-finite values return an error.
 func InitDeviceMonitorFromEnv() error {
 	if s := os.Getenv(deviceMonitorIntervalSecEnv); s != "" {
 		n, err := strconv.ParseInt(s, 10, 64)
@@ -75,6 +76,12 @@ func InitDeviceMonitorFromEnv() error {
 		f, err := strconv.ParseFloat(s, 64)
 		if err != nil {
 			return fmt.Errorf("%s must be a positive number: %w", deviceMonitorMaxTempCEnv, err)
+		}
+		// ParseFloat accepts "NaN", "Inf" and "-Inf" without an error, and a
+		// NaN threshold makes every temperature comparison false, silently
+		// disabling temperature-based health checks. Reject non-finite values.
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return fmt.Errorf("%s must be a finite positive number, got %q", deviceMonitorMaxTempCEnv, s)
 		}
 		if f <= 0 {
 			return fmt.Errorf("%s must be a positive number, got %f", deviceMonitorMaxTempCEnv, f)
