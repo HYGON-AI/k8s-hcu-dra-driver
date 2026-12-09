@@ -39,6 +39,10 @@ rules:
   - apiGroups: [""]
     resources: ["nodes"]
     verbs: ["get", "list", "watch", "update"]
+  # Warning events on ResourceClaims affected by an evicted unhealthy device.
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch", "update"]
 
 ---
 apiVersion: rbac.authorization.k8s.io/v1

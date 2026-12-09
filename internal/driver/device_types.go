@@ -8,6 +8,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/record"
 )
 
 // DeviceStateOptions configures the DRA driver runtime.
@@ -38,6 +39,12 @@ type DeviceState struct {
 	nodeName  string
 
 	clientset kubernetes.Interface
+
+	// eventBroadcaster/recorder publish Warning events on affected ResourceClaims
+	// when an unhealthy device is evicted from ResourceSlice. Nil when no
+	// clientset was supplied (tests).
+	eventBroadcaster record.EventBroadcaster
+	recorder         record.EventRecorder
 
 	// stateFile is the path to the JSON file used to persist prepared state
 	// across process restarts. It lives under cdiRoot.

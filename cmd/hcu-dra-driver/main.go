@@ -112,7 +112,7 @@ func main() {
 
 	// Sample device health once before the first publish so a broken card is
 	// never advertised; a failed round is non-fatal (verdicts stay Unknown).
-	if err := state.RefreshDeviceHealth(); err != nil {
+	if err := state.RefreshDeviceHealth(ctx); err != nil {
 		klog.Warningf("initial refresh device health: %v", err)
 	}
 
@@ -131,7 +131,7 @@ func main() {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if err := state.RefreshDeviceHealth(); err != nil {
+				if err := state.RefreshDeviceHealth(ctx); err != nil {
 					klog.Warningf("periodic refresh device health: %v", err)
 				}
 				if err := driver.PublishResources(ctx, plugin, state, nodeName); err != nil {

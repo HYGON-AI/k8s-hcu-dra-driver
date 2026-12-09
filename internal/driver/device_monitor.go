@@ -4,10 +4,15 @@
 package driver
 
 import (
+	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	dcgm "github.com/HYGON-AI/hcu-dcgm/v3/pkg/dcgm"
+	corev1 "k8s.io/api/core/v1"
+	resourceapi "k8s.io/api/resource/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
 )
 
@@ -15,6 +20,29 @@ import (
 // which a device is marked Unhealthy (the card may be offline or the driver
 // unresponsive).
 const monitorMaxFailStreak = 3
+
+// reasonDeviceUnhealthy is the Event reason used when a device is evicted from
+// ResourceSlice on behalf of the ResourceClaims still allocated to it.
+const reasonDeviceUnhealthy = "DeviceUnhealthy"
+
+// healthTransition records a verdict change detected during one sampling round.
+// Collected under s.mu but acted on (API calls) after the lock is released.
+type healthTransition struct {
+	DeviceName string
+	DvInd      int
+	Prev       DeviceHealthStatus
+	Next       DeviceHealthStatus
+	TempC      float64
+	FailStreak int
+}
+
+// reason explains the Unhealthy verdict in human-readable form.
+func (t healthTransition) reason() string {
+	if t.TempC >= DeviceMonitorMaxTempC {
+		return fmt.Sprintf("board temperature %.1fC >= threshold %.0fC", t.TempC, DeviceMonitorMaxTempC)
+	}
+	return fmt.Sprintf("%d consecutive sampling failures", t.FailStreak)
+}
 
 // DeviceHealthStatus is the tri-state health verdict for one physical HCU.
 type DeviceHealthStatus string
@@ -108,17 +136,24 @@ func evaluateHealth(info *DeviceHealthInfo, sampleErr error) DeviceHealthStatus 
 // RefreshDeviceHealth samples all allocatable devices and updates health state.
 // Returns non-nil when at least one device sampling failed; per-device failures
 // only grow that device's fail streak without failing the whole round.
-func (s *DeviceState) RefreshDeviceHealth() error {
+// Unhealthy transitions emit Warning events on the ResourceClaims still
+// allocated to the evicted device.
+func (s *DeviceState) RefreshDeviceHealth(ctx context.Context) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.refreshDeviceHealth()
+	transitions, err := s.refreshDeviceHealth()
+	s.mu.Unlock()
+
+	s.emitUnhealthyEvents(ctx, transitions)
+	return err
 }
 
 // refreshDeviceHealth samples health for every allocatable device and prunes
 // health entries for devices that are no longer enumerated.
-// Caller must hold s.mu.
-func (s *DeviceState) refreshDeviceHealth() error {
+// Caller must hold s.mu. Returns verdict transitions so events can be emitted
+// without holding the lock.
+func (s *DeviceState) refreshDeviceHealth() ([]healthTransition, error) {
 	var firstErr error
+	var transitions []healthTransition
 	changed := false
 
 	for _, alloc := range s.allocatable {
@@ -160,6 +195,14 @@ func (s *DeviceState) refreshDeviceHealth() error {
 			changed = true
 			klog.Infof("device health changed: device=%s dvInd=%d %s -> %s (temp=%.1fC util=%d%% memUsed=%.0fMiB)",
 				alloc.Name, alloc.DvInd, prev, info.Health, info.TemperatureC, info.UtilPercent, info.MemoryUsedMiB)
+			transitions = append(transitions, healthTransition{
+				DeviceName: alloc.Name,
+				DvInd:      alloc.DvInd,
+				Prev:       prev,
+				Next:       info.Health,
+				TempC:      info.TemperatureC,
+				FailStreak: info.FailStreak,
+			})
 		}
 		s.health[alloc.Name] = info
 	}
@@ -176,7 +219,7 @@ func (s *DeviceState) refreshDeviceHealth() error {
 	if changed {
 		s.notifyHealthChangedLocked()
 	}
-	return firstErr
+	return transitions, firstErr
 }
 
 // notifyHealthChangedLocked hints listeners that at least one health verdict changed.
@@ -213,4 +256,74 @@ func (s *DeviceState) IsDeviceUnhealthy(name string) bool {
 // HealthChanges returns the channel hinted on health transitions.
 func (s *DeviceState) HealthChanges() <-chan struct{} {
 	return s.healthCh
+}
+
+// emitUnhealthyEvents reports Unhealthy transitions on the ResourceClaims still
+// allocated to the evicted device. Those claims keep their allocation, but the
+// device disappears from ResourceSlice, so a pod restart leaves the claim
+// unschedulable until the device recovers. Events are emitted after the state
+// lock is released; failures are logged and never block sampling.
+func (s *DeviceState) emitUnhealthyEvents(ctx context.Context, transitions []healthTransition) {
+	for _, t := range transitions {
+		if t.Next != DeviceUnhealthy {
+			continue
+		}
+		claims := s.claimsAllocatedToDevice(ctx, t.DeviceName)
+		if len(claims) == 0 {
+			klog.Warningf("device %s (dvInd=%d) removed from ResourceSlice (%s); no allocated claims on this node are affected",
+				t.DeviceName, t.DvInd, t.reason())
+			continue
+		}
+
+		names := make([]string, 0, len(claims))
+		for _, claim := range claims {
+			names = append(names, claim.Namespace+"/"+claim.Name)
+		}
+		klog.Warningf("device %s (dvInd=%d) removed from ResourceSlice (%s); affected claims: %s",
+			t.DeviceName, t.DvInd, t.reason(), strings.Join(names, ", "))
+
+		if s.recorder == nil {
+			continue
+		}
+		for _, claim := range claims {
+			s.recorder.Eventf(claim, corev1.EventTypeWarning, reasonDeviceUnhealthy,
+				"HCU device %s on node %s was marked Unhealthy (%s) and removed from ResourceSlice. "+
+					"The allocation of this claim no longer resolves, so its pod will stay Pending after a "+
+					"restart until the device becomes healthy and is republished. Affected claims: %s",
+				t.DeviceName, s.nodeName, t.reason(), strings.Join(names, ", "))
+		}
+	}
+}
+
+// claimsAllocatedToDevice returns ResourceClaims whose allocation still binds
+// this node's copy of the given device, whether or not they were prepared yet.
+func (s *DeviceState) claimsAllocatedToDevice(ctx context.Context, deviceName string) []*resourceapi.ResourceClaim {
+	if s.clientset == nil {
+		return nil
+	}
+	// Bound the API call: this runs on the sampling loop, which must not stall
+	// on an unresponsive API server.
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	list, err := s.clientset.ResourceV1().ResourceClaims("").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		klog.Warningf("list ResourceClaims for device %s events: %v", deviceName, err)
+		return nil
+	}
+
+	var affected []*resourceapi.ResourceClaim
+	for i := range list.Items {
+		claim := &list.Items[i]
+		if claim.Status.Allocation == nil {
+			continue
+		}
+		for _, result := range claim.Status.Allocation.Devices.Results {
+			if result.Driver == DriverName && result.Pool == s.nodeName && result.Device == deviceName {
+				affected = append(affected, claim)
+				break
+			}
+		}
+	}
+	return affected
 }
