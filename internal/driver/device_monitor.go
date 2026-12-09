@@ -268,7 +268,14 @@ func (s *DeviceState) emitUnhealthyEvents(ctx context.Context, transitions []hea
 		if t.Next != DeviceUnhealthy {
 			continue
 		}
-		claims := s.claimsAllocatedToDevice(ctx, t.DeviceName)
+		claims, err := s.claimsAllocatedToDevice(ctx, t.DeviceName)
+		if err != nil {
+			// The claim list is unknown, so we cannot tell whether any claim
+			// is affected. Say so explicitly instead of claiming there are none.
+			klog.Warningf("device %s (dvInd=%d) removed from ResourceSlice (%s); unable to determine affected claims: %v",
+				t.DeviceName, t.DvInd, t.reason(), err)
+			continue
+		}
 		if len(claims) == 0 {
 			klog.Warningf("device %s (dvInd=%d) removed from ResourceSlice (%s); no allocated claims on this node are affected",
 				t.DeviceName, t.DvInd, t.reason())
@@ -297,9 +304,11 @@ func (s *DeviceState) emitUnhealthyEvents(ctx context.Context, transitions []hea
 
 // claimsAllocatedToDevice returns ResourceClaims whose allocation still binds
 // this node's copy of the given device, whether or not they were prepared yet.
-func (s *DeviceState) claimsAllocatedToDevice(ctx context.Context, deviceName string) []*resourceapi.ResourceClaim {
+// A non-nil error means the claim list is unknown (API failure or timeout); a
+// nil error with an empty slice means the list was fetched and nothing matches.
+func (s *DeviceState) claimsAllocatedToDevice(ctx context.Context, deviceName string) ([]*resourceapi.ResourceClaim, error) {
 	if s.clientset == nil {
-		return nil
+		return nil, nil
 	}
 	// Bound the API call: this runs on the sampling loop, which must not stall
 	// on an unresponsive API server.
@@ -308,8 +317,7 @@ func (s *DeviceState) claimsAllocatedToDevice(ctx context.Context, deviceName st
 
 	list, err := s.clientset.ResourceV1().ResourceClaims("").List(ctx, metav1.ListOptions{})
 	if err != nil {
-		klog.Warningf("list ResourceClaims for device %s events: %v", deviceName, err)
-		return nil
+		return nil, fmt.Errorf("list ResourceClaims for device %s: %w", deviceName, err)
 	}
 
 	var affected []*resourceapi.ResourceClaim
@@ -325,5 +333,5 @@ func (s *DeviceState) claimsAllocatedToDevice(ctx context.Context, deviceName st
 			}
 		}
 	}
-	return affected
+	return affected, nil
 }
