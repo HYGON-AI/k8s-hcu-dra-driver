@@ -8,15 +8,17 @@ import (
 	"fmt"
 
 	dcgm "github.com/HYGON-AI/hcu-dcgm/v3/pkg/dcgm"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/kubernetes/scheme"
+	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
 )
 
 func NewDeviceState(ctx context.Context, opts DeviceStateOptions) (*DeviceState, error) {
-	_ = ctx
-
 	if opts.DriverName == "" {
 		return nil, fmt.Errorf("driverName is required")
 	}
@@ -56,6 +58,8 @@ func NewDeviceState(ctx context.Context, opts DeviceStateOptions) (*DeviceState,
 
 	state := &DeviceState{
 		allocatable: allocatable,
+		health:      make(map[string]*DeviceHealthInfo),
+		healthCh:    make(chan struct{}, 1),
 		cdiRoot:     opts.CDIRoot,
 		cdiVendor:   opts.DriverName,
 		nodeName:    opts.NodeName,
@@ -79,11 +83,26 @@ func NewDeviceState(ctx context.Context, opts DeviceStateOptions) (*DeviceState,
 		}
 	}
 
+	// Events are how operators learn that a device was evicted from
+	// ResourceSlice and which claims are affected; the recorder is async and
+	// best-effort, so a failure to publish an event never blocks health sampling.
+	// Started last so earlier setup failures do not leave broadcaster goroutines.
+	if opts.Clientset != nil {
+		broadcaster := record.NewBroadcaster(record.WithContext(ctx))
+		broadcaster.StartLogging(klog.V(4).Infof)
+		broadcaster.StartRecordingToSink(&typedcorev1.EventSinkImpl{Interface: opts.Clientset.CoreV1().Events("")})
+		state.eventBroadcaster = broadcaster
+		state.recorder = broadcaster.NewRecorder(scheme.Scheme, corev1.EventSource{Component: "hcu-dra-driver"})
+	}
+
 	klog.Infof("Initialized HCU DRA driver: %d allocatable device(s)", len(state.allocatable))
 	return state, nil
 }
 
 func (s *DeviceState) Shutdown() error {
+	if s.eventBroadcaster != nil {
+		s.eventBroadcaster.Shutdown()
+	}
 	return dcgm.ShutDown()
 }
 

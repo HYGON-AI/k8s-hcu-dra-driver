@@ -8,6 +8,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/record"
 )
 
 // DeviceStateOptions configures the DRA driver runtime.
@@ -19,15 +20,31 @@ type DeviceStateOptions struct {
 	Clientset  kubernetes.Interface
 }
 
-// DeviceState holds node-local state: allocatable devices and CDI base spec settings.
+// DeviceState holds node-local state: allocatable devices, device health and
+// CDI base spec settings.
 type DeviceState struct {
 	allocatable map[string]*AllocatableDevice
+
+	// health tracks the latest monitor snapshot per allocatable device name.
+	// It is transient (not persisted): rebuilt by the first sampling round
+	// after a restart.
+	health map[string]*DeviceHealthInfo
+
+	// healthCh is buffered(1) and receives a hint on any health transition;
+	// the DRA health gRPC stream selects on it.
+	healthCh chan struct{}
 
 	cdiRoot   string
 	cdiVendor string
 	nodeName  string
 
 	clientset kubernetes.Interface
+
+	// eventBroadcaster/recorder publish Warning events on affected ResourceClaims
+	// when an unhealthy device is evicted from ResourceSlice. Nil when no
+	// clientset was supplied (tests).
+	eventBroadcaster record.EventBroadcaster
+	recorder         record.EventRecorder
 
 	// stateFile is the path to the JSON file used to persist prepared state
 	// across process restarts. It lives under cdiRoot.
