@@ -192,12 +192,29 @@ spec:
 
 •**上报 kubelet**：驱动实现了 DRAResourceHealth gRPC 服务（Kubernetes 1.34+ alpha，KEP-4680，需在 kube-apiserver 与 kubelet 上开启 `ResourceHealthStatus` 特性门控），健康变化实时推送给 kubelet，最终由 kubelet 填充到 Pod 的 `containerStatuses[].allocatedResourcesStatus` 字段（可通过 `kubectl describe pod` 查看）。
 
-### 4.4.3 相关配置
+### 4.4.3 DeviceTaint 设备故障隔离与自动恢复
+
+在开启 `DRADeviceTaints` 特性门控（kube-apiserver / kube-scheduler / kubelet 均需开启，Kubernetes 1.34+ alpha）的集群中，驱动会用 `DeviceTaint` 表达设备健康状态，由调度器按 taint effect 自动做出调度/驱逐决策，替代直接从 ResourceSlice 摘除设备的方式：
+
+•**Taint 规范**：key 为 `dra.hygon.com/health`；
+  - Unhealthy 设备发布 `NoSchedule` effect（value=`unschedulable`），新任务不再调度到该设备，但已分配的 Claim 仍可正常 resolve（相比直接摘除设备，Pod 重启前不会卡 Pending）；
+  - Unhealthy 持续 `DEVICE_TAINT_ESCALATE_SECONDS`（默认 0=关闭）后升级为 `NoExecute` effect（value=`evict`），驱逐已运行且未容忍该 taint 的 Pod；升级后保持 NoExecute 直到设备恢复，避免 NoSchedule↔NoExecute 抖动；
+  - Healthy 设备清除 taint 并重置升级计时，恢复调度；
+  - Unknown 不视为恢复，保留已发布的 taint，避免探测缺失导致设备被过早重新放行。
+
+•**容忍度**：业务可在 DeviceClass 中通过 `deviceTolerations` 声明容忍特定 taint（如容忍 `NoSchedule` 以接受降级设备），从而控制故障设备上工作负载的去留。
+
+•**特性门控关闭时的降级**：若 apiserver 未开启 `DRADeviceTaints`，发布带 taint 的 ResourceSlice 时 apiserver 会静默丢弃 taint 字段，kubeletplugin 据此返回 `DroppedFieldsError`。驱动识别后自动禁用 taint 发布，回退为 4.4.2 所述"从 ResourceSlice 摘除不健康设备"的既有隔离行为，并仅告警一次，不影响驱动其余功能。
+
+•**状态持久化**：每台设备的隔离起始时间与是否已升级 NoExecute 会持久化到 `<CDI_ROOT>/hcu-dra-driver-taint-state.state`，驱动重启后可继续推进 NoExecute 升级计时，避免重启绕过驱逐。
+
+### 4.4.4 相关配置
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | DEVICE_MONITOR_INTERVAL_SECONDS | 30 | 健康采样周期（秒） |
 | DEVICE_MONITOR_MAX_TEMP_C | 105 | 判定不健康的板卡温度阈值（℃） |
+| DEVICE_TAINT_ESCALATE_SECONDS | 0 | Unhealthy 持续多少秒后从 NoSchedule 升级为 NoExecute（驱逐已运行 Pod）；0=仅 NoSchedule 不驱逐。需开启 DRADeviceTaints 特性门控 |
 
 驱动日志中会输出健康状态迁移记录，例如：
 

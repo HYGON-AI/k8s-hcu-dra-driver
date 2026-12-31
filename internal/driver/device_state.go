@@ -41,6 +41,9 @@ func NewDeviceState(ctx context.Context, opts DeviceStateOptions) (*DeviceState,
 		klog.Infof("Restored %d prepared claim(s) from %s", len(prepared), sf)
 	}
 
+	tsf := taintStateFilePath(opts.CDIRoot)
+	taints := loadTaintState(tsf)
+
 	// Drop vHCUs left on the host after force-delete / driver crash, then re-enumerate
 	// so VDeviceCount reflects the post-reconcile host state.
 	reconcileStaleHostVDevices(prepared)
@@ -57,15 +60,17 @@ func NewDeviceState(ctx context.Context, opts DeviceStateOptions) (*DeviceState,
 	}
 
 	state := &DeviceState{
-		allocatable: allocatable,
-		health:      make(map[string]*DeviceHealthInfo),
-		healthCh:    make(chan struct{}, 1),
-		cdiRoot:     opts.CDIRoot,
-		cdiVendor:   opts.DriverName,
-		nodeName:    opts.NodeName,
-		clientset:   opts.Clientset,
-		stateFile:   sf,
-		prepared:    prepared,
+		allocatable:    allocatable,
+		health:         make(map[string]*DeviceHealthInfo),
+		healthCh:       make(chan struct{}, 1),
+		cdiRoot:        opts.CDIRoot,
+		cdiVendor:      opts.DriverName,
+		nodeName:       opts.NodeName,
+		clientset:      opts.Clientset,
+		stateFile:      sf,
+		taints:         taints,
+		taintStateFile: tsf,
+		prepared:       prepared,
 	}
 
 	if err := state.createStandardCDISpecFile(); err != nil {

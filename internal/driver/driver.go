@@ -5,8 +5,10 @@ package driver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
+	"time"
 
 	"github.com/HYGON-AI/hcu-dcgm/v3/pkg/dcgm"
 	resourceapi "k8s.io/api/resource/v1"
@@ -55,6 +57,18 @@ func (d *Driver) UnprepareResourceClaims(
 }
 
 func (d *Driver) HandleError(ctx context.Context, err error, msg string) {
+	// A DroppedFieldsError with DRADeviceTaints means the apiserver has the
+	// feature gate off and silently strips taints. Disable taint publishing so
+	// the next PublishResources falls back to omitting unhealthy devices; the
+	// plugin keeps running and reporting health, only taint isolation is lost.
+	var dropped *resourceslice.DroppedFieldsError
+	if errors.As(err, &dropped) {
+		for _, feat := range dropped.DisabledFeatures() {
+			if feat == "DRADeviceTaints" {
+				d.state.taints.disableOnDroppedFields()
+			}
+		}
+	}
 	apiruntime.HandleErrorWithContext(ctx, err, msg)
 }
 
@@ -157,15 +171,31 @@ func requestCapacityFor(claim *resourceapi.ResourceClaim, requestName string, al
 }
 
 func PublishResources(ctx context.Context, helper *kubeletplugin.Helper, state *DeviceState, nodeName string) error {
+	// Snapshot health once so the loop below does not take the state lock per
+	// device. The reconciler's per-device state is still advanced under s.mu.
+	health := state.HealthSnapshot()
+	taintsDisabled := state.taints.taintsDisabled.Load()
+	now := time.Now()
+
 	var resourceSlice resourceslice.Slice
 	for _, device := range state.allocatable {
-		// Unhealthy cards stay unpublished (no new allocations) until the health
-		// monitor marks them Healthy again; prepared claims are unaffected.
-		if state.IsDeviceUnhealthy(device.Name) {
-			klog.Warningf("skip publishing unhealthy device %s", device.Name)
+		verdict := deviceHealthOf(health, device.Name)
+
+		// When DRADeviceTaints is available, an unhealthy device stays published
+		// with a taint so already-allocated claims keep resolving; only NoExecute
+		// evicts them. When taints are disabled (gate off), fall back to omitting
+		// the device entirely — the original isolation behavior.
+		if taintsDisabled && verdict == DeviceUnhealthy {
+			klog.Warningf("skip publishing unhealthy device %s (taints disabled)", device.Name)
 			continue
 		}
-		resourceSlice.Devices = append(resourceSlice.Devices, device.GetDevice())
+
+		dev := device.GetDevice()
+		state.mu.Lock()
+		dev.Taints = state.taints.desiredTaints(device.Name, verdict, now)
+		state.mu.Unlock()
+
+		resourceSlice.Devices = append(resourceSlice.Devices, dev)
 	}
 
 	resources := resourceslice.DriverResources{

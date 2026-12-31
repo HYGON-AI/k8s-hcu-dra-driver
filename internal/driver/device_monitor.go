@@ -195,6 +195,11 @@ func (s *DeviceState) refreshDeviceHealth() ([]healthTransition, error) {
 			changed = true
 			klog.Infof("device health changed: device=%s dvInd=%d %s -> %s (temp=%.1fC util=%d%% memUsed=%.0fMiB)",
 				alloc.Name, alloc.DvInd, prev, info.Health, info.TemperatureC, info.UtilPercent, info.MemoryUsedMiB)
+			// Start the NoExecute escalation clock at the actual verdict change
+			// so escalation timing does not depend on when PublishResources runs.
+			if prev != DeviceUnhealthy && info.Health == DeviceUnhealthy {
+				s.taints.markIsolated(alloc.Name, time.Now())
+			}
 			transitions = append(transitions, healthTransition{
 				DeviceName: alloc.Name,
 				DvInd:      alloc.DvInd,
@@ -218,6 +223,12 @@ func (s *DeviceState) refreshDeviceHealth() ([]healthTransition, error) {
 
 	if changed {
 		s.notifyHealthChangedLocked()
+		// Persist isolation timing so NoExecute escalation survives a restart.
+		// Only written on transitions to avoid touching disk every sample round.
+		if err := s.saveTaintState(); err != nil {
+			// Non-fatal: a missed save only risks an inaccurate escalation clock.
+			klog.Warningf("save taint state: %v", err)
+		}
 	}
 	return transitions, firstErr
 }
@@ -253,17 +264,40 @@ func (s *DeviceState) IsDeviceUnhealthy(name string) bool {
 	return ok && info.Health == DeviceUnhealthy
 }
 
+// deviceHealthOf returns the verdict for a device from a health snapshot,
+// defaulting to Unknown when no sample has been collected yet. The snapshot is
+// assumed to be already copied (see HealthSnapshot); the caller controls locking.
+func deviceHealthOf(health map[string]*DeviceHealthInfo, name string) DeviceHealthStatus {
+	if info, ok := health[name]; ok {
+		return info.Health
+	}
+	return DeviceUnknown
+}
+
 // HealthChanges returns the channel hinted on health transitions.
 func (s *DeviceState) HealthChanges() <-chan struct{} {
 	return s.healthCh
 }
 
 // emitUnhealthyEvents reports Unhealthy transitions on the ResourceClaims still
-// allocated to the evicted device. Those claims keep their allocation, but the
-// device disappears from ResourceSlice, so a pod restart leaves the claim
-// unschedulable until the device recovers. Events are emitted after the state
-// lock is released; failures are logged and never block sampling.
+// allocated to the affected device. With DRADeviceTaints enabled the device is
+// published with a NoSchedule taint (new allocations blocked, already-allocated
+// claims still resolve); with taints disabled the device is omitted from the
+// ResourceSlice, so a pod restart leaves the claim unschedulable until the
+// device recovers. Events are emitted after the state lock is released;
+// failures are logged and never block sampling.
 func (s *DeviceState) emitUnhealthyEvents(ctx context.Context, transitions []healthTransition) {
+	taintsDisabled := s.taints.taintsDisabled.Load()
+	// isolation describes what happened to the device; pendingNote explains the
+	// pod-restart risk, which only applies when the device is omitted (taints
+	// disabled), not when it is merely tainted.
+	isolation := "tainted NoSchedule in ResourceSlice"
+	pendingNote := ""
+	if taintsDisabled {
+		isolation = "removed from ResourceSlice"
+		pendingNote = " The allocation of this claim no longer resolves, so its pod will stay Pending after a restart until the device becomes healthy and is republished."
+	}
+
 	for _, t := range transitions {
 		if t.Next != DeviceUnhealthy {
 			continue
@@ -272,13 +306,13 @@ func (s *DeviceState) emitUnhealthyEvents(ctx context.Context, transitions []hea
 		if err != nil {
 			// The claim list is unknown, so we cannot tell whether any claim
 			// is affected. Say so explicitly instead of claiming there are none.
-			klog.Warningf("device %s (dvInd=%d) removed from ResourceSlice (%s); unable to determine affected claims: %v",
-				t.DeviceName, t.DvInd, t.reason(), err)
+			klog.Warningf("device %s (dvInd=%d) %s (%s); unable to determine affected claims: %v",
+				t.DeviceName, t.DvInd, isolation, t.reason(), err)
 			continue
 		}
 		if len(claims) == 0 {
-			klog.Warningf("device %s (dvInd=%d) removed from ResourceSlice (%s); no allocated claims on this node are affected",
-				t.DeviceName, t.DvInd, t.reason())
+			klog.Warningf("device %s (dvInd=%d) %s (%s); no allocated claims on this node are affected",
+				t.DeviceName, t.DvInd, isolation, t.reason())
 			continue
 		}
 
@@ -286,18 +320,16 @@ func (s *DeviceState) emitUnhealthyEvents(ctx context.Context, transitions []hea
 		for _, claim := range claims {
 			names = append(names, claim.Namespace+"/"+claim.Name)
 		}
-		klog.Warningf("device %s (dvInd=%d) removed from ResourceSlice (%s); affected claims: %s",
-			t.DeviceName, t.DvInd, t.reason(), strings.Join(names, ", "))
+		klog.Warningf("device %s (dvInd=%d) %s (%s); affected claims: %s",
+			t.DeviceName, t.DvInd, isolation, t.reason(), strings.Join(names, ", "))
 
 		if s.recorder == nil {
 			continue
 		}
 		for _, claim := range claims {
 			s.recorder.Eventf(claim, corev1.EventTypeWarning, reasonDeviceUnhealthy,
-				"HCU device %s on node %s was marked Unhealthy (%s) and removed from ResourceSlice. "+
-					"The allocation of this claim no longer resolves, so its pod will stay Pending after a "+
-					"restart until the device becomes healthy and is republished. Affected claims: %s",
-				t.DeviceName, s.nodeName, t.reason(), strings.Join(names, ", "))
+				"HCU device %s on node %s was marked Unhealthy (%s) and %s.%s Affected claims: %s",
+				t.DeviceName, s.nodeName, t.reason(), isolation, pendingNote, strings.Join(names, ", "))
 		}
 	}
 }
