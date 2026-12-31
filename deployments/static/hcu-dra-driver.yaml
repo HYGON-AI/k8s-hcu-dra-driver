@@ -113,6 +113,11 @@ spec:
               value: "30"
             - name: DEVICE_MONITOR_MAX_TEMP_C
               value: "105"
+            # Unhealthy 设备持续多少秒后从 NoSchedule 升级为 NoExecute（驱逐已运行 Pod）；
+            # 0=仅 NoSchedule 不驱逐。需 apiserver/scheduler/kubelet 开启 DRADeviceTaints 特性门控，
+            # 门控关闭时驱动自动回退为从 ResourceSlice 移除不健康设备。
+            - name: DEVICE_TAINT_ESCALATE_SECONDS
+              value: "0"
           volumeMounts:
             - name: plugins-registry
               mountPath: /var/lib/kubelet/plugins_registry

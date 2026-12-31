@@ -25,6 +25,11 @@ const (
 	defaultDeviceMonitorMaxTempC    = 105.0
 )
 
+const (
+	deviceTaintEscalateSecEnv     = "DEVICE_TAINT_ESCALATE_SECONDS"
+	defaultDeviceTaintEscalateSec = int64(0) // 0 = NoSchedule only, no NoExecute escalation
+)
+
 // DeviceSplitCount is the max number of vHCUs one physical HCU can be split into.
 // Loaded from DEVICE_SPLIT_COUNT at startup; defaults to 4.
 var DeviceSplitCount int64 = defaultDeviceSplitCount
@@ -37,6 +42,13 @@ var DeviceMonitorIntervalSec int64 = defaultDeviceMonitorIntervalSec
 // device is marked Unhealthy. Loaded from DEVICE_MONITOR_MAX_TEMP_C at startup;
 // defaults to 105.
 var DeviceMonitorMaxTempC = defaultDeviceMonitorMaxTempC
+
+// DeviceTaintEscalateSec is the number of seconds a device stays Unhealthy
+// before its NoSchedule DeviceTaint escalates to NoExecute (eviction of already
+// running pods). 0 disables escalation: unhealthy devices only get a NoSchedule
+// taint and never evict. Loaded from DEVICE_TAINT_ESCALATE_SECONDS at startup;
+// defaults to 0.
+var DeviceTaintEscalateSec int64 = defaultDeviceTaintEscalateSec
 
 // InitDeviceSplitCountFromEnv loads DEVICE_SPLIT_COUNT into DeviceSplitCount.
 // Empty value keeps the default; non-positive or non-integer values return an error.
@@ -88,5 +100,25 @@ func InitDeviceMonitorFromEnv() error {
 		}
 		DeviceMonitorMaxTempC = f
 	}
+	return nil
+}
+
+// InitDeviceTaintFromEnv loads DEVICE_TAINT_ESCALATE_SECONDS into
+// DeviceTaintEscalateSec. Empty value keeps the default; negative values return
+// an error.
+func InitDeviceTaintFromEnv() error {
+	s := os.Getenv(deviceTaintEscalateSecEnv)
+	if s == "" {
+		DeviceTaintEscalateSec = defaultDeviceTaintEscalateSec
+		return nil
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return fmt.Errorf("%s must be a non-negative integer: %w", deviceTaintEscalateSecEnv, err)
+	}
+	if n < 0 {
+		return fmt.Errorf("%s must be a non-negative integer, got %d", deviceTaintEscalateSecEnv, n)
+	}
+	DeviceTaintEscalateSec = n
 	return nil
 }

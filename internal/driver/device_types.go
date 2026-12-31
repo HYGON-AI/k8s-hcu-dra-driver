@@ -50,6 +50,14 @@ type DeviceState struct {
 	// across process restarts. It lives under cdiRoot.
 	stateFile string
 
+	// taints computes DeviceTaints from health state and tracks per-device
+	// isolation timing. taintsDisabled (atomic) is set when the apiserver
+	// rejects DRADeviceTaints, falling back to omitting unhealthy devices.
+	taints *taintReconciler
+
+	// taintStateFile persists isolation timing across restarts.
+	taintStateFile string
+
 	mu       sync.Mutex
 	prepared map[types.UID][]PreparedDevice
 }

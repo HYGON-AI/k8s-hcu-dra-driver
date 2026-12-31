@@ -40,6 +40,9 @@ func main() {
 	if err := driver.InitDeviceMonitorFromEnv(); err != nil {
 		klog.Fatalf("%v", err)
 	}
+	if err := driver.InitDeviceTaintFromEnv(); err != nil {
+		klog.Fatalf("%v", err)
+	}
 	flag.Parse()
 
 	nodeName := getenvDefault("NODE_NAME", "")
